@@ -1,0 +1,38 @@
+[project]
+name = "youtube-mcp"
+dynamic = ["version"]
+description = "YouTube MCP server (stdio & Streamable HTTP with FastMCP GoogleProvider OAuth) combining a zero-quota RSS watchlist with personal YouTube Data API v3 account management"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=4.0,<5",
+    "httpx>=0.28",
+    "mcp>=2.0",
+    "pydantic>=2.0",
+    "starlette>=0.40",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "respx>=0.22", "anyio>=4", "py-key-value-aio>=0.4"]
+
+[project.urls]
+Homepage = "https://github.com/4t8dd/youtube-mcp"
+Repository = "https://github.com/4t8dd/youtube-mcp"
+
+[project.scripts]
+youtube-mcp = "youtube_mcp.__main__:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "youtube_mcp.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
