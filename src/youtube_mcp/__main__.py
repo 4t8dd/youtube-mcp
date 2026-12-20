@@ -1,28 +1,27 @@
 """Entry point.
 
-Stdio MCP (launched by agy / Claude Code):
-    youtube-mcp --auth-setup ~/Downloads/client_secret.json  # save Desktop OAuth client JSON
-    youtube-mcp --login                                      # sign in locally (stdio mode)
-    youtube-mcp                                              # run stdio MCP server
-
 Streamable HTTP MCP (with FastMCP GoogleProvider OAuth — each user signs in with their own Google account):
-    youtube-mcp --http --allowed-emails you@example.com      # http://127.0.0.1:8000/mcp
+    export GOOGLE_OAUTH_CLIENT_ID="...apps.googleusercontent.com"
+    export GOOGLE_OAUTH_CLIENT_SECRET="GOCSPX-..."
+    youtube-mcp --http --allowed-emails you@example.com
     youtube-mcp --http --host 0.0.0.0 --port 8000 \\
         --base-url https://yt.example.com --allowed-emails you@example.com
 
-Utilities:
-    youtube-mcp --auth-status                                # verify stdio OAuth status
-    youtube-mcp --sync-watchlist                             # pull YouTube subscriptions into watchlist
-    youtube-mcp --subscribe @CleoAbram                       # subscribe on YouTube (+ add to watchlist)
-    youtube-mcp --import ~/Downloads/subscriptions.csv       # seed/extend watchlist from CSV
-    youtube-mcp --check                                      # fetch every RSS feed once and report
+Stdio MCP (launched by agy / Claude Code, no background daemon):
+    youtube-mcp --auth-setup ~/Downloads/client_secret.json  # save Desktop OAuth client JSON
+    youtube-mcp --login                                      # sign in locally
+    youtube-mcp                                              # run stdio MCP server
+
+Utilities (stdio credentials):
+    youtube-mcp --auth-status                                # verify signed-in YouTube channel
+    youtube-mcp --logout                                     # revoke & remove local token
+    youtube-mcp --subscribe @CleoAbram                       # subscribe on YouTube
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import datetime as dt
 import ipaddress
 import json
 import logging
@@ -36,19 +35,13 @@ import httpx
 from . import __version__
 from .account import YouTubeAccount, YouTubeAPIError
 from .auth import AuthError, ClientConfig, GoogleAuth, parse_client_secret, setup_client_secret
-from .feeds import FeedReader
 from .server import build_google_provider, create_server
-from .watchlist import CHANNEL_ID_RE, Channel, Watchlist, WatchlistError
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _xdg(var: str, fallback: str) -> Path:
     return Path(os.environ.get(var) or Path.home() / fallback) / "youtube-mcp"
-
-
-def default_watchlist() -> Path:
-    return _xdg("XDG_CONFIG_HOME", ".config") / "watchlist.json"
 
 
 def default_client_secret() -> Path:
@@ -99,15 +92,6 @@ def _load_jwt_signing_key(key_file: str | None) -> str | None:
     return env_key or None
 
 
-def legacy_ids() -> dict[str, str]:
-    """Channel IDs resolved by version 0.2.0, so importing doesn't re-fetch channel pages."""
-    try:
-        data = json.loads((_xdg("XDG_CACHE_HOME", ".cache") / "channel_ids.json").read_text())
-        return {k: v for k, v in data.items() if isinstance(v, str) and CHANNEL_ID_RE.fullmatch(v)}
-    except (OSError, ValueError):
-        return {}
-
-
 def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(headers={"User-Agent": f"youtube-mcp/{__version__}"})
 
@@ -122,48 +106,12 @@ def load_oauth_client_config(client_secret_path: Path) -> ClientConfig:
         raw = json.loads(client_secret_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise AuthError(
-            "No OAuth client configured (client_secret.json not found, and GOOGLE_OAUTH_CLIENT_ID / "
-            "GOOGLE_OAUTH_CLIENT_SECRET env vars are not set). "
-            "Run: youtube-mcp --auth-setup /path/to/client_secret.json"
+            "No OAuth client configured (set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET, "
+            "or run: youtube-mcp --auth-setup /path/to/client_secret.json)."
         ) from exc
     except (OSError, ValueError) as exc:
         raise AuthError(f"Couldn't read client secret JSON file: {exc}") from exc
     return parse_client_secret(raw)
-
-
-async def do_import(watchlist_path: Path, csv_path: Path) -> int:
-    async with _client() as http:
-        wl = Watchlist(watchlist_path, http)
-        stats = await wl.import_csv(csv_path, known_ids=legacy_ids())
-        _, unresolved = await wl.channels()
-    print(
-        f"Imported {stats['added']} new of {stats['in_file']} channels; watchlist now has "
-        f"{stats['total']} ({len(unresolved)} without an ID yet) -> {watchlist_path}",
-        file=sys.stderr,
-    )
-    return 0
-
-
-async def do_check(watchlist_path: Path) -> int:
-    async with _client() as http:
-        resolved, unresolved = await Watchlist(watchlist_path, http).channels()
-        print(f"{len(resolved)} channels, {len(unresolved)} without an ID", file=sys.stderr)
-        for ch in unresolved:
-            print(f"  no ID yet: {ch.title}  {ch.url}", file=sys.stderr)
-        since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
-        res = await FeedReader(http).recent_uploads(
-            resolved, since=since, include_shorts=True, description_chars=0, limit=500
-        )
-        shorts = sum(1 for v in res["videos"] if v["is_short"])
-        unknown = sum(1 for v in res["videos"] if v["is_short"] is None)
-        print(
-            f"last 24 h: {res['videos_found']} videos ({shorts} Shorts, {unknown} undetermined), "
-            f"{len(res['failed_channels'])} feed failures",
-            file=sys.stderr,
-        )
-        for f in res["failed_channels"]:
-            print(f"  feed failed: {f['title']}: {f['error']}", file=sys.stderr)
-        return 1 if unresolved or res["failed_channels"] else 0
 
 
 async def do_login(client_secret_path: Path, token_path: Path, *, open_browser: bool) -> int:
@@ -197,36 +145,11 @@ async def do_logout(client_secret_path: Path, token_path: Path) -> int:
     return 0
 
 
-async def do_sync_watchlist(watchlist_path: Path, client_secret_path: Path, token_path: Path, *, prune: bool) -> int:
-    async with _client() as http:
-        auth = GoogleAuth(client_secret_path, token_path, http)
-        subs, complete = await YouTubeAccount(auth, http).list_subscriptions(limit=None if prune else 500)
-        if prune and not complete:
-            raise YouTubeAPIError("Refusing to prune watchlist because subscription list was incomplete.")
-        incoming = [
-            Channel(
-                title=s["title"],
-                url=s["url"],
-                channel_id=s["channel_id"],
-                added_at=(s.get("subscribed_at") or "")[:10] or None,
-            )
-            for s in subs
-        ]
-        stats = await Watchlist(watchlist_path, http).sync_resolved(incoming, prune=prune)
-    print(
-        f"Synced {stats['in_account']} YouTube subscriptions: +{stats['added']} added, "
-        f"-{stats['removed']} removed, {stats['total']} total -> {watchlist_path}",
-        file=sys.stderr,
-    )
-    return 0
-
-
-async def do_subscribe(watchlist_path: Path, client_secret_path: Path, token_path: Path, channel_ref: str) -> int:
+async def do_subscribe(client_secret_path: Path, token_path: Path, channel_ref: str) -> int:
     async with _client() as http:
         auth = GoogleAuth(client_secret_path, token_path, http)
         res = await YouTubeAccount(auth, http).subscribe(channel_ref)
         ch = res["channel"]
-        await Watchlist(watchlist_path, http).add_resolved(ch["channel_id"], ch["title"], ch["url"])
     verb = "Already subscribed to" if res["already_subscribed"] else "Subscribed to"
     print(f"{verb} {ch['title']} ({ch['handle'] or ch['channel_id']})", file=sys.stderr)
     return 0
@@ -235,12 +158,7 @@ async def do_subscribe(watchlist_path: Path, client_secret_path: Path, token_pat
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="youtube-mcp",
-        description="YouTube MCP server (stdio and Streamable HTTP with FastMCP GoogleProvider OAuth)",
-    )
-    parser.add_argument(
-        "--watchlist",
-        default=os.environ.get("YOUTUBE_WATCHLIST") or str(default_watchlist()),
-        help="The watchlist JSON file (default: ~/.config/youtube-mcp/watchlist.json)",
+        description="YouTube MCP server (Streamable HTTP with FastMCP GoogleProvider OAuth + stdio)",
     )
     parser.add_argument(
         "--client-secret",
@@ -306,11 +224,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly allow any Google account on a non-loopback --http host (shares your project API quota)",
     )
-    parser.add_argument(
-        "--no-auth",
-        action="store_true",
-        help="Disable OAuth in --http mode (loopback only; exposes RSS watchlist tools only, no account tools)",
-    )
 
     # Mutually exclusive one-shot CLI actions
     actions = parser.add_mutually_exclusive_group()
@@ -323,30 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
     actions.add_argument("--auth-status", action="store_true", help="Show local stdio OAuth status, then exit")
     actions.add_argument("--logout", action="store_true", help="Revoke and remove saved local OAuth tokens, then exit")
     actions.add_argument(
-        "--sync-watchlist",
-        action="store_true",
-        help="Sync the local watchlist from your YouTube account subscriptions, then exit",
-    )
-    actions.add_argument(
         "--subscribe",
         metavar="CHANNEL",
         help="Subscribe your YouTube account to a channel (@handle, URL, or UC... ID), then exit",
     )
-    actions.add_argument(
-        "--import",
-        dest="import_csv",
-        metavar="CSV",
-        help="Add the channels from a subscriptions CSV export to the watchlist, then exit",
-    )
-    actions.add_argument("--check", action="store_true", help="Fetch every feed once, report, then exit")
 
-    # Action modifiers
     parser.add_argument("--no-browser", action="store_true", help="With --login, print URL without opening a browser")
-    parser.add_argument(
-        "--prune",
-        action="store_true",
-        help="With --sync-watchlist, remove channels no longer in your YouTube subscriptions",
-    )
     return parser
 
 
@@ -354,8 +249,6 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.prune and not args.sync_watchlist:
-        parser.error("--prune can only be used with --sync-watchlist")
     if args.no_browser and not args.login:
         parser.error("--no-browser can only be used with --login")
 
@@ -366,7 +259,6 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    watchlist_path = Path(args.watchlist).expanduser()
     client_secret_path = Path(args.client_secret).expanduser()
     token_path = Path(args.token).expanduser()
 
@@ -381,73 +273,49 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(asyncio.run(do_auth_status(client_secret_path, token_path)))
         if args.logout:
             sys.exit(asyncio.run(do_logout(client_secret_path, token_path)))
-        if args.sync_watchlist:
-            sys.exit(asyncio.run(do_sync_watchlist(watchlist_path, client_secret_path, token_path, prune=args.prune)))
         if args.subscribe:
-            sys.exit(asyncio.run(do_subscribe(watchlist_path, client_secret_path, token_path, args.subscribe)))
-        if args.import_csv:
-            sys.exit(asyncio.run(do_import(watchlist_path, Path(args.import_csv).expanduser())))
-        if args.check:
-            sys.exit(asyncio.run(do_check(watchlist_path)))
+            sys.exit(asyncio.run(do_subscribe(client_secret_path, token_path, args.subscribe)))
 
         use_http = args.http or args.transport == "http"
         if use_http:
             is_loopback = _is_loopback_host(args.host)
-            if args.no_auth:
-                if not is_loopback:
-                    raise AuthError("--no-auth is only allowed on loopback hosts (127.0.0.1 / localhost / ::1).")
-                base_url = (args.base_url or f"http://{args.host}:{args.port}").rstrip("/")
+            allowed_emails = _parse_csv_list(args.allowed_emails)
+            allowed_domains = _parse_csv_list(args.allowed_domains)
+            if not is_loopback and not args.base_url:
+                raise AuthError(
+                    f"--base-url (e.g. https://yt.example.com) is required when binding to non-loopback host {args.host!r}."
+                )
+            if not is_loopback and not (allowed_emails or allowed_domains or args.allow_any_google_user):
+                raise AuthError(
+                    "Refusing to start on a non-loopback host without --allowed-emails / --allowed-domains "
+                    "(or explicit --allow-any-google-user)."
+                )
+            base_url = (args.base_url or f"http://{args.host}:{args.port}").rstrip("/")
+            parsed_base = urlparse(base_url)
+            if not is_loopback and parsed_base.scheme != "https":
                 print(
-                    f"Streamable HTTP MCP (RSS watchlist only, no auth) listening on {base_url}{args.mcp_path}",
+                    f"WARNING: --base-url {base_url!r} is not HTTPS; use HTTPS in production.",
                     file=sys.stderr,
                 )
-                server = create_server(
-                    watchlist_path,
-                    client_secret_path=client_secret_path,
-                    token_path=token_path,
-                    auth=None,
-                    enable_account_tools=False,
-                )
-            else:
-                allowed_emails = _parse_csv_list(args.allowed_emails)
-                allowed_domains = _parse_csv_list(args.allowed_domains)
-                if not is_loopback and not args.base_url:
-                    raise AuthError(
-                        f"--base-url (e.g. https://yt.example.com) is required when binding to non-loopback host {args.host!r}."
-                    )
-                if not is_loopback and not (allowed_emails or allowed_domains or args.allow_any_google_user):
-                    raise AuthError(
-                        "Refusing to start on a non-loopback host without --allowed-emails / --allowed-domains "
-                        "(or explicit --allow-any-google-user)."
-                    )
-                base_url = (args.base_url or f"http://{args.host}:{args.port}").rstrip("/")
-                parsed_base = urlparse(base_url)
-                if not is_loopback and parsed_base.scheme != "https":
-                    print(
-                        f"WARNING: --base-url {base_url!r} is not HTTPS; use HTTPS in production.",
-                        file=sys.stderr,
-                    )
-                cfg = load_oauth_client_config(client_secret_path)
-                jwt_key = _load_jwt_signing_key(args.jwt_signing_key_file)
-                auth_provider = build_google_provider(
-                    cfg,
-                    base_url=base_url,
-                    jwt_signing_key=jwt_key,
-                )
-                print(
-                    f"Streamable HTTP MCP listening on {base_url}{args.mcp_path}\n"
-                    f"Google OAuth callback URI: {base_url}/auth/callback",
-                    file=sys.stderr,
-                )
-                server = create_server(
-                    watchlist_path,
-                    client_secret_path=client_secret_path,
-                    token_path=token_path,
-                    auth=auth_provider,
-                    enable_account_tools=True,
-                    allowed_emails=allowed_emails,
-                    allowed_domains=allowed_domains,
-                )
+            cfg = load_oauth_client_config(client_secret_path)
+            jwt_key = _load_jwt_signing_key(args.jwt_signing_key_file)
+            auth_provider = build_google_provider(
+                cfg,
+                base_url=base_url,
+                jwt_signing_key=jwt_key,
+            )
+            print(
+                f"Streamable HTTP MCP listening on {base_url}{args.mcp_path}\n"
+                f"Google OAuth callback URI: {base_url}/auth/callback",
+                file=sys.stderr,
+            )
+            server = create_server(
+                client_secret_path=client_secret_path,
+                token_path=token_path,
+                auth=auth_provider,
+                allowed_emails=allowed_emails,
+                allowed_domains=allowed_domains,
+            )
             server.run(
                 transport="streamable-http",
                 host=args.host,
@@ -456,11 +324,11 @@ def main(argv: list[str] | None = None) -> None:
                 show_banner=False,
             )
             return
-    except (WatchlistError, AuthError, YouTubeAPIError, FileNotFoundError, PermissionError, httpx.HTTPError) as exc:
+    except (AuthError, YouTubeAPIError, FileNotFoundError, PermissionError, httpx.HTTPError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    create_server(watchlist_path, client_secret_path=client_secret_path, token_path=token_path).run(
+    create_server(client_secret_path=client_secret_path, token_path=token_path).run(
         transport="stdio",
         show_banner=False,
     )

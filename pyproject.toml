@@ -1,7 +1,7 @@
 [project]
 name = "youtube-mcp"
 dynamic = ["version"]
-description = "YouTube MCP server (stdio & Streamable HTTP with FastMCP GoogleProvider OAuth) combining a zero-quota RSS watchlist with personal YouTube Data API v3 account management"
+description = "YouTube MCP server (FastMCP Streamable HTTP with Google OAuth + stdio) over the live YouTube Data API v3 and public RSS feeds"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"

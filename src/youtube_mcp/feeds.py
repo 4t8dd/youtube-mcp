@@ -1,10 +1,9 @@
 """Recent uploads from YouTube's public per-channel RSS feeds.
 
-``https://www.youtube.com/feeds/videos.xml?channel_id=UC...`` needs no API key,
-no sign-in and no quota. Each feed holds up to 15 newest uploads with title,
-publish time, description, thumbnail, view count and like count. It has no
-durations, so Shorts are told apart by asking ``youtube.com/shorts/<id>``:
-a Short answers 200, a normal video redirects to ``/watch``.
+``https://www.youtube.com/feeds/videos.xml?channel_id=UC...`` costs zero API quota.
+Each feed holds up to 15 newest uploads with title, publish time, description,
+thumbnail, view count and like count. Shorts are detected by checking
+``youtube.com/shorts/<id>`` (200 for a Short, redirect to ``/watch`` otherwise).
 """
 
 from __future__ import annotations
@@ -20,8 +19,6 @@ from typing import Any
 
 import httpx
 
-from .watchlist import BROWSER_HEADERS, Channel
-
 log = logging.getLogger(__name__)
 
 FEED_URL = "https://www.youtube.com/feeds/videos.xml"
@@ -35,6 +32,13 @@ NS = {
     "atom": "http://www.w3.org/2005/Atom",
     "yt": "http://www.youtube.com/xml/schemas/2015",
     "media": "http://search.yahoo.com/mrss/",
+}
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "en",
+    "Cookie": "SOCS=CAI",
 }
 
 
@@ -56,7 +60,7 @@ def _int(value: str | None) -> int | None:
 
 
 def parse_feed(xml_text: str) -> list[dict[str, Any]]:
-    """Turn a channel feed into video dicts (newest first, as YouTube orders them)."""
+    """Turn a channel RSS feed into video dicts (newest first, as YouTube orders them)."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -84,7 +88,6 @@ def parse_feed(xml_text: str) -> list[dict[str, Any]]:
                 stats = community.find("media:statistics", NS)
                 rating = community.find("media:starRating", NS)
                 views = _int(stats.get("views")) if stats is not None else None
-                # The feed's starRating count is the video's like count.
                 likes = _int(rating.get("count")) if rating is not None else None
         videos.append(
             {
@@ -150,7 +153,7 @@ class FeedReader:
             result = True
         elif resp.status_code in (301, 302, 303, 307, 308) and "/watch" in resp.headers.get("location", ""):
             result = False
-        else:  # consent page, rate limiting, ...: don't guess, don't cache
+        else:
             return None
         self._shorts[video_id] = result
         self._shorts.move_to_end(video_id)
@@ -160,7 +163,7 @@ class FeedReader:
 
     async def recent_uploads(
         self,
-        channels: list[Channel],
+        channels: list[dict[str, Any]],
         *,
         since: dt.datetime,
         include_shorts: bool,
@@ -168,26 +171,28 @@ class FeedReader:
         limit: int,
         refresh: bool = False,
     ) -> dict[str, Any]:
+        """Fetch recent uploads for a list of subscription dicts (each with ``channel_id`` and ``title``)."""
         sem = asyncio.Semaphore(FEED_CONCURRENCY)
 
-        async def fetch(ch: Channel) -> list[dict[str, Any]]:
+        async def fetch(ch: dict[str, Any]) -> list[dict[str, Any]]:
             async with sem:
-                return await self.channel_feed(ch.channel_id or "", refresh=refresh)
+                return await self.channel_feed(str(ch.get("channel_id") or ""), refresh=refresh)
 
         results = await asyncio.gather(*(fetch(ch) for ch in channels), return_exceptions=True)
         found: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
         maybe_more: list[str] = []
         for ch, result in zip(channels, results):
+            cid = str(ch.get("channel_id") or "")
+            title = str(ch.get("title") or cid)
             if isinstance(result, BaseException):
                 if not isinstance(result, FeedError):
                     raise result
-                failed.append({"channel_id": ch.channel_id or "", "title": ch.title, "error": str(result)})
+                failed.append({"channel_id": cid, "title": title, "error": str(result)})
                 continue
             recent = [dict(v) for v in result if parse_time(v["published_at"]) >= since]
-            # The feed holds at most 15 entries; only flag if the feed is full and all fell inside the window.
             if len(result) >= FEED_MAX_ITEMS and len(recent) == len(result):
-                maybe_more.append(ch.title)
+                maybe_more.append(title)
             found.extend(recent)
 
         async def label(v: dict[str, Any]) -> None:

@@ -12,8 +12,11 @@ Quota costs (default project quota is 10,000 units/day, reset at midnight Pacifi
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -21,16 +24,33 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 from .auth import AuthError, GoogleAuth, safe_json
-from .watchlist import CHANNEL_ID_RE, CHANNEL_PATH_RE, is_youtube_host, normalize_url
 
 log = logging.getLogger(__name__)
 
 API_BASE = "https://www.googleapis.com/youtube/v3"
+CHANNEL_ID_RE = re.compile(r"UC[0-9A-Za-z_-]{22}")
+CHANNEL_PATH_RE = re.compile(r"/channel/(UC[0-9A-Za-z_-]{22})")
 VIDEO_ID_RE = re.compile(r"[0-9A-Za-z_-]{11}")
+SUBS_CACHE_SECONDS = 15 * 60
+SUBS_CACHE_MAX_USERS = 100
 
 
 class YouTubeAPIError(Exception):
     """YouTube Data API error formatted cleanly for the user or MCP caller."""
+
+
+def is_youtube_host(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    return host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip()
+    if url.startswith("http://"):
+        url = "https://" + url[len("http://") :]
+    if url.startswith("https://youtube.com/") or url.startswith("https://m.youtube.com/"):
+        url = "https://www.youtube.com/" + url.split("/", 3)[3]
+    return url.rstrip("/")
 
 
 def extract_video_id(ref: str) -> str:
@@ -121,10 +141,14 @@ class YouTubeAccount:
         http: httpx.AsyncClient,
         *,
         context_token_getter: Callable[[], str | None] | None = None,
+        user_key_getter: Callable[[], str | None] | None = None,
     ):
         self.auth = auth
         self.http = http
         self._context_token_getter = context_token_getter
+        self._user_key_getter = user_key_getter
+        # Per-user short-lived cache of complete subscription lists: user_key -> (fetched_at, subs)
+        self._subs_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
 
     async def _bearer_token(self, *, force_refresh: bool = False) -> tuple[str, bool]:
         """Return (access_token, can_retry_refresh)."""
@@ -141,6 +165,21 @@ class YouTubeAccount:
             "Not authenticated with Google. Sign in via your MCP client's OAuth flow, "
             "or for stdio mode run: youtube-mcp --login"
         )
+
+    async def _cache_key(self) -> str:
+        if self._user_key_getter is not None:
+            uk = self._user_key_getter()
+            if uk:
+                return "u:" + hashlib.sha256(uk.encode("utf-8")).hexdigest()[:16]
+        token, _ = await self._bearer_token()
+        return "t:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+    async def _invalidate_subs_cache(self) -> None:
+        try:
+            key = await self._cache_key()
+            self._subs_cache.pop(key, None)
+        except YouTubeAPIError:
+            pass
 
     async def _request(
         self,
@@ -184,12 +223,8 @@ class YouTubeAccount:
             return {"channel_id": None, "title": None, "note": "Signed-in Google account has no YouTube channel yet."}
         return _shape_channel(items[0])
 
-    async def resolve_channel(self, ref: str, *, allow_name_guess: bool = False) -> dict[str, Any]:
-        """Resolve a UC... ID, @handle, youtube.com channel/user URL via channels.list (1 unit).
-
-        Plain names without '@' are only guessed via compact ``forHandle`` when
-        ``allow_name_guess=True`` (never for write mutations like subscribe).
-        """
+    async def resolve_channel(self, ref: str) -> dict[str, Any]:
+        """Resolve an explicit UC... ID, @handle, or youtube.com channel/user URL via channels.list (1 unit)."""
         cid, handle, username = _parse_channel_lookup(ref)
         if cid:
             data = await self._request("GET", "channels", params={"part": "snippet,statistics", "id": cid})
@@ -214,16 +249,6 @@ class YouTubeAccount:
                 raise YouTubeAPIError(f"No YouTube channel found for username {username!r}.")
             return _shape_channel(items[0])
 
-        if allow_name_guess:
-            compact = re.sub(r"\s+", "", ref.strip())
-            if compact:
-                data = await self._request(
-                    "GET", "channels", params={"part": "snippet,statistics", "forHandle": compact}
-                )
-                items = data.get("items") or []
-                if items:
-                    return _shape_channel(items[0])
-
         raise YouTubeAPIError(
             f"Please specify an explicit @handle (e.g. '@CleoAbram'), youtube.com channel URL, or UC... channel ID "
             f"instead of plain name {ref!r}. Use search_youtube(query={ref!r}, kind='channel') to confirm the exact channel first."
@@ -231,8 +256,23 @@ class YouTubeAccount:
 
     # -- subscriptions -----------------------------------------------------------
 
-    async def list_subscriptions(self, *, limit: int | None = 200) -> tuple[list[dict[str, Any]], bool]:
-        """Return (subscriptions, complete) where ``complete`` is True if all pages were fetched."""
+    async def list_subscriptions(
+        self, *, limit: int | None = 200, refresh: bool = False
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return (subscriptions, complete) where ``complete`` is True if all pages were fetched.
+
+        Full subscription lists are cached per user for 15 minutes (invalidated on subscribe/unsubscribe).
+        """
+        cache_key = await self._cache_key()
+        if not refresh:
+            cached = self._subs_cache.get(cache_key)
+            if cached and time.time() - cached[0] < SUBS_CACHE_SECONDS:
+                self._subs_cache.move_to_end(cache_key)
+                all_subs = cached[1]
+                if limit is None or len(all_subs) <= limit:
+                    return [dict(s) for s in all_subs], True
+                return [dict(s) for s in all_subs[:limit]], False
+
         subs: list[dict[str, Any]] = []
         page_token: str | None = None
         complete = True
@@ -270,6 +310,13 @@ class YouTubeAccount:
             if limit is not None and len(subs) >= limit:
                 complete = False
                 break
+
+        if complete:
+            self._subs_cache[cache_key] = (time.time(), [dict(s) for s in subs])
+            self._subs_cache.move_to_end(cache_key)
+            while len(self._subs_cache) > SUBS_CACHE_MAX_USERS:
+                self._subs_cache.popitem(last=False)
+
         return subs, complete
 
     async def find_subscription(self, channel_id: str) -> dict[str, Any] | None:
@@ -291,7 +338,7 @@ class YouTubeAccount:
         }
 
     async def subscribe(self, ref: str) -> dict[str, Any]:
-        ch = await self.resolve_channel(ref, allow_name_guess=False)
+        ch = await self.resolve_channel(ref)
         cid = ch["channel_id"]
         existing = await self.find_subscription(cid)
         if existing:
@@ -307,6 +354,7 @@ class YouTubeAccount:
             params={"part": "snippet"},
             json_body={"snippet": {"resourceId": {"kind": "youtube#channel", "channelId": cid}}},
         )
+        await self._invalidate_subs_cache()
         return {
             "subscribed": True,
             "already_subscribed": False,
@@ -342,6 +390,7 @@ class YouTubeAccount:
             }
 
         await self._request("DELETE", "subscriptions", params={"id": sub["subscription_id"]})
+        await self._invalidate_subs_cache()
         return {
             "unsubscribed": True,
             "subscription_id": sub["subscription_id"],

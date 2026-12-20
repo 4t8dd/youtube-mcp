@@ -1,18 +1,20 @@
-"""FastMCP server supporting both stdio and Streamable HTTP (with GoogleProvider OAuth).
+"""FastMCP server for personal YouTube account management over Streamable HTTP or stdio.
 
 * **Streamable HTTP (`--http`)**: Uses FastMCP's built-in ``GoogleProvider`` OAuth 2.1 proxy.
-  Any user connecting from ``agy``, Claude Code, or another MCP client signs in with their own
-  Google account automatically; each tool call uses that user's upstream Google token via
-  ``get_access_token()`` and gets an isolated per-user watchlist keyed on the user's verified
-  Google ``sub`` claim.
-* **Stdio (default)**: Runs locally with zero daemon. RSS watchlist tools work with zero API
-  quota; personal YouTube account tools use local Desktop OAuth (``--login`` or ``login_youtube``).
+  Each user connects from ``agy``, Claude Code, or another MCP client and signs in with their
+  own Google account; every tool call uses that user's upstream Google token via
+  ``get_access_token()``.
+* **Stdio (default)**: Runs locally with zero daemon using Desktop OAuth (``--login`` or
+  ``login_youtube``).
+
+No ``watchlist.json`` is needed: ``get_recent_uploads`` reads your live YouTube subscriptions
+(1 quota unit per 50 subscriptions, cached 15 min) and fetches each channel's public RSS feed
+(0 quota units).
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
@@ -35,7 +37,6 @@ from . import __version__
 from .account import YouTubeAccount, YouTubeAPIError
 from .auth import YOUTUBE_SCOPE, AuthError, ClientConfig, GoogleAuth
 from .feeds import FeedReader, parse_time
-from .watchlist import Channel, Watchlist, WatchlistError
 
 log = logging.getLogger(__name__)
 
@@ -46,20 +47,15 @@ GOOGLE_OAUTH_SCOPES = [
 ]
 
 INSTRUCTIONS = """\
-A YouTube MCP server combining a zero-quota RSS watchlist with personal YouTube account management:
+Personal YouTube account MCP server powered by the live YouTube Data API v3 and public RSS feeds:
 
-1. Local RSS watchlist (zero API quota): list_channels, add_channel, remove_channel, and
-   get_recent_uploads (default: last 24 hours, Shorts left out). Changing the local watchlist
-   alone never subscribes or unsubscribes on YouTube.
-
-2. Personal YouTube account management (YouTube Data API v3):
-   account_status, list_subscriptions, subscribe_channel, unsubscribe_channel, sync_watchlist,
-   search_youtube, list_playlists, list_playlist_items, create_playlist, add_to_playlist,
-   remove_from_playlist, and rate_video.
-   Use subscribe_channel / unsubscribe_channel when the user asks to subscribe or unsubscribe
-   on their real YouTube account (also keeps the local watchlist in sync by default).
-   Pass an explicit @handle, channel URL, or UC... channel ID to subscribe_channel (1 + 1 + 50
-   quota units); use search_youtube (100 units) only when you need to find an unknown channel.
+* Subscriptions & feeds: list_subscriptions, get_recent_uploads (pulls your live subscriptions
+  and reads each channel's zero-quota RSS feed; default last 24 hours, Shorts excluded),
+  subscribe_channel, unsubscribe_channel.
+* Discovery, playlists & ratings: search_youtube (100 quota units/call), list_playlists,
+  list_playlist_items, create_playlist, add_to_playlist, remove_from_playlist, rate_video.
+* Pass an explicit @handle, youtube.com channel URL, or UC... channel ID to subscribe_channel
+  (1 + 1 + 50 quota units); use search_youtube only when you need to find an unknown channel.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
@@ -71,6 +67,14 @@ REMOVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 def _fastmcp_bearer_token() -> str | None:
     tok = get_access_token()
     return tok.token if tok and tok.token else None
+
+
+def _fastmcp_user_key() -> str | None:
+    tok = get_access_token()
+    if not tok:
+        return None
+    claims = tok.claims if isinstance(tok.claims, dict) else {}
+    return str(claims.get("sub") or tok.subject or claims.get("email") or "").strip() or None
 
 
 class AllowlistMiddleware(Middleware):
@@ -99,32 +103,6 @@ class AllowlistMiddleware(Middleware):
         return await call_next(context)
 
 
-class _WatchlistPool:
-    """Resolves either a single local watchlist (stdio) or an isolated per-user watchlist (HTTP OAuth)."""
-
-    def __init__(self, default_path: Path, http: httpx.AsyncClient, *, per_user: bool):
-        self.default_path = default_path
-        self.http = http
-        self.per_user = per_user
-        self._default = Watchlist(default_path, http)
-        self._users: dict[str, Watchlist] = {}
-
-    def current(self) -> Watchlist:
-        if not self.per_user:
-            return self._default
-        tok = get_access_token()
-        claims = tok.claims if (tok and isinstance(tok.claims, dict)) else {}
-        user_key = str(claims.get("sub") or (tok.subject if tok else "") or claims.get("email") or "").strip()
-        if not user_key:
-            raise ToolError("Authenticated Google user identity unavailable. Reconnect your MCP client.")
-        digest = hashlib.sha256(user_key.encode("utf-8")).hexdigest()[:16]
-        wl = self._users.get(digest)
-        if wl is None:
-            wl = Watchlist(self.default_path.parent / "users" / digest / "watchlist.json", self.http)
-            self._users[digest] = wl
-        return wl
-
-
 def build_google_provider(
     cfg: ClientConfig,
     *,
@@ -151,9 +129,11 @@ def build_google_provider(
     )
 
 
-def match_channels(channels: list[Channel], wanted: list[str]) -> tuple[list[Channel], list[str]]:
-    """Match each wanted entry by channel ID, @handle, or a case-insensitive title fragment."""
-    picked: dict[str, Channel] = {}
+def match_subscriptions(
+    subscriptions: list[dict[str, Any]], wanted: list[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Match subscription entries by channel ID or case-insensitive title fragment."""
+    picked: dict[str, dict[str, Any]] = {}
     unmatched: list[str] = []
     for raw in wanted:
         q = raw.strip()
@@ -162,21 +142,20 @@ def match_channels(channels: list[Channel], wanted: list[str]) -> tuple[list[Cha
             unmatched.append(raw)
             continue
         hits = [
-            ch
-            for ch in channels
-            if ch.channel_id == q or (ch.handle or "").lower().lstrip("@") == ql or ql in ch.title.lower()
+            s
+            for s in subscriptions
+            if s.get("channel_id") == q or ql in str(s.get("title") or "").lower()
         ]
         if not hits:
             unmatched.append(raw)
-        for ch in hits:
-            picked[ch.channel_id or ch.url] = ch
+        for s in hits:
+            picked[str(s["channel_id"])] = s
     return list(picked.values()), unmatched
 
 
 def build_server(
-    watchlist: Watchlist | _WatchlistPool,
     feeds: FeedReader,
-    account: YouTubeAccount | None,
+    account: YouTubeAccount,
     *,
     auth: AuthProvider | None = None,
     expose_paths: bool = True,
@@ -201,106 +180,11 @@ def build_server(
         mask_error_details=is_http_auth,
     )
 
-    def _wl() -> Watchlist:
-        return watchlist.current() if isinstance(watchlist, _WatchlistPool) else watchlist
-
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(_: Request) -> Response:
         return PlainTextResponse("ok")
 
-    async def load() -> tuple[Watchlist, list[Channel], list[Channel]]:
-        wl = _wl()
-        try:
-            resolved, unresolved = await wl.channels()
-            return wl, resolved, unresolved
-        except WatchlistError as exc:
-            raise ToolError(str(exc)) from exc
-
-    # -- Local / per-user RSS watchlist tools ------------------------------------
-
-    @server.tool(title="List watched channels", annotations=READ_ONLY)
-    async def list_channels() -> dict[str, Any]:
-        """List the channels on the user's watchlist: title, URL, @handle, channel ID, date added."""
-        wl, resolved, unresolved = await load()
-        out: dict[str, Any] = {
-            "count": len(resolved) + len(unresolved),
-            "channels": [c.to_dict() for c in resolved],
-            "unresolved": [c.to_dict() for c in unresolved],
-        }
-        if expose_paths:
-            out["file"] = str(wl.path)
-        return out
-
-    @server.tool(title="Add a channel to the watchlist", annotations=ADD)
-    async def add_channel(
-        channel: Annotated[str, Field(description="An @handle, a youtube.com channel URL, or a UC... channel ID")],
-    ) -> dict[str, Any]:
-        """Add a YouTube channel to the RSS watchlist only (doesn't subscribe on YouTube)."""
-        try:
-            ch, added = await _wl().add(channel)
-        except WatchlistError as exc:
-            raise ToolError(str(exc)) from exc
-        return {"added": added, "already_on_list": not added, "channel": ch.to_dict()}
-
-    @server.tool(title="Remove a channel from the watchlist", annotations=REMOVE)
-    async def remove_channel(
-        channel: Annotated[str, Field(description="Channel ID, @handle, URL, exact title or a unique part of the title")],
-    ) -> dict[str, Any]:
-        """Remove one channel from the RSS watchlist only (doesn't unsubscribe on YouTube).
-        If the text matches several channels, nothing is removed and the matches are listed."""
-        try:
-            ch = await _wl().remove(channel)
-        except WatchlistError as exc:
-            raise ToolError(str(exc)) from exc
-        return {"removed": ch.to_dict()}
-
-    @server.tool(title="Get recent uploads from watched channels", annotations=READ_ONLY)
-    async def get_recent_uploads(
-        hours: Annotated[int, Field(ge=1, le=24 * 30, description="Look back this many hours (ignored if since is set)")] = 24,
-        since: Annotated[str | None, Field(description="ISO 8601 time; only videos published at or after it")] = None,
-        channels: Annotated[
-            list[str] | None,
-            Field(
-                max_length=500,
-                description="Only these channels: channel IDs, @handles or title fragments (default: the whole watchlist)",
-            ),
-        ] = None,
-        include_shorts: Annotated[bool, Field(description="Keep YouTube Shorts")] = False,
-        description_chars: Annotated[int, Field(ge=0, le=5000, description="Truncate descriptions (0 = full)")] = 300,
-        limit: Annotated[int, Field(ge=1, le=500, description="Maximum videos to return, newest first")] = 150,
-        refresh: Annotated[bool, Field(description="Bypass the 15-minute feed cache")] = False,
-    ) -> dict[str, Any]:
-        """New videos from the watched channels: title, channel, publish time, views, likes,
-        thumbnail, description excerpt and whether it's a Short."""
-        if since:
-            try:
-                start = parse_time(since)
-            except ValueError as exc:
-                raise ToolError(f"since must be an ISO 8601 time, got {since!r}") from exc
-        else:
-            start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
-        _, resolved, unresolved = await load()
-        targets, unmatched = match_channels(resolved, channels) if channels else (resolved, [])
-        if channels and not targets:
-            raise ToolError(f"No watched channel matches {channels}. Call list_channels to see them.")
-        result = await feeds.recent_uploads(
-            targets,
-            since=start,
-            include_shorts=include_shorts,
-            description_chars=description_chars,
-            limit=limit,
-            refresh=refresh,
-        )
-        if unmatched:
-            result["unmatched_channels"] = unmatched
-        if unresolved and not channels:
-            result["unresolved_channels"] = [ch.title for ch in unresolved]
-        return result
-
-    if account is None:
-        return server
-
-    # -- Personal YouTube account tools (FastMCP OAuth or local stdio OAuth) ----
+    # -- Auth status & stdio login/logout ---------------------------------------
 
     @server.tool(title="Check YouTube account connection", annotations=READ_ONLY)
     async def account_status() -> dict[str, Any]:
@@ -354,7 +238,6 @@ def build_server(
             out["token_path"] = str(account.auth.token_path)
         return out
 
-    # Register local stdio login/logout tools only when NOT using FastMCP HTTP OAuth.
     if not is_http_auth and account.auth is not None:
 
         @server.tool(title="Sign in to a YouTube account (stdio mode)", annotations=WRITE)
@@ -385,16 +268,62 @@ def build_server(
                 raise ToolError(str(exc)) from exc
             return {"logged_out": True, "token_removed": removed}
 
+    # -- Subscriptions & live RSS uploads ---------------------------------------
+
     @server.tool(title="List YouTube account subscriptions", annotations=READ_ONLY)
     async def list_subscriptions(
         limit: Annotated[int, Field(ge=1, le=500, description="Maximum subscriptions to return")] = 200,
+        refresh: Annotated[bool, Field(description="Bypass the 15-minute subscription cache")] = False,
     ) -> dict[str, Any]:
         """List channels the signed-in YouTube account is subscribed to (alphabetical)."""
         try:
-            subs, complete = await account.list_subscriptions(limit=limit)
+            subs, complete = await account.list_subscriptions(limit=limit, refresh=refresh)
         except YouTubeAPIError as exc:
             raise ToolError(str(exc)) from exc
         return {"count": len(subs), "complete": complete, "subscriptions": subs}
+
+    @server.tool(title="Get recent uploads from your YouTube subscriptions", annotations=READ_ONLY)
+    async def get_recent_uploads(
+        hours: Annotated[int, Field(ge=1, le=24 * 30, description="Look back this many hours (ignored if since is set)")] = 24,
+        since: Annotated[str | None, Field(description="ISO 8601 time; only videos published at or after it")] = None,
+        channels: Annotated[
+            list[str] | None,
+            Field(
+                max_length=500,
+                description="Only these subscribed channels: channel IDs or title fragments (default: all subscriptions)",
+            ),
+        ] = None,
+        include_shorts: Annotated[bool, Field(description="Keep YouTube Shorts")] = False,
+        description_chars: Annotated[int, Field(ge=0, le=5000, description="Truncate descriptions (0 = full)")] = 300,
+        limit: Annotated[int, Field(ge=1, le=500, description="Maximum videos to return, newest first")] = 150,
+        refresh: Annotated[bool, Field(description="Bypass 15-minute subscription and RSS feed caches")] = False,
+    ) -> dict[str, Any]:
+        """Recent videos from your live YouTube subscriptions using public RSS feeds (zero quota for feeds)."""
+        if since:
+            try:
+                start = parse_time(since)
+            except ValueError as exc:
+                raise ToolError(f"since must be an ISO 8601 time, got {since!r}") from exc
+        else:
+            start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+        try:
+            subs, _ = await account.list_subscriptions(limit=None, refresh=refresh)
+        except YouTubeAPIError as exc:
+            raise ToolError(str(exc)) from exc
+        targets, unmatched = match_subscriptions(subs, channels) if channels else (subs, [])
+        if channels and not targets:
+            raise ToolError(f"No subscribed channel matches {channels}. Call list_subscriptions to see them.")
+        result = await feeds.recent_uploads(
+            targets,
+            since=start,
+            include_shorts=include_shorts,
+            description_chars=description_chars,
+            limit=limit,
+            refresh=refresh,
+        )
+        if unmatched:
+            result["unmatched_channels"] = unmatched
+        return result
 
     @server.tool(title="Subscribe to a YouTube channel", annotations=ADD)
     async def subscribe_channel(
@@ -402,25 +331,12 @@ def build_server(
             str,
             Field(description="Explicit @handle (e.g. '@CleoAbram'), youtube.com channel URL, or UC... channel ID"),
         ],
-        sync_watchlist: Annotated[
-            bool,
-            Field(description="Also add the subscribed channel to your RSS watchlist"),
-        ] = True,
     ) -> dict[str, Any]:
-        """Subscribe the user's real YouTube account to a channel (idempotent if already subscribed)."""
+        """Subscribe the user's YouTube account to a channel (idempotent if already subscribed)."""
         try:
-            res = await account.subscribe(channel)
+            return await account.subscribe(channel)
         except YouTubeAPIError as exc:
             raise ToolError(str(exc)) from exc
-        if sync_watchlist:
-            ch = res["channel"]
-            try:
-                _, wl_added = await _wl().add_resolved(ch["channel_id"], ch["title"], ch["url"])
-                res["watchlist_added"] = wl_added
-            except (WatchlistError, OSError) as exc:
-                res["watchlist_added"] = False
-                res["watchlist_error"] = str(exc)
-        return res
 
     @server.tool(title="Unsubscribe from a YouTube channel", annotations=REMOVE)
     async def unsubscribe_channel(
@@ -428,62 +344,14 @@ def build_server(
             str,
             Field(description="Channel UC... ID, @handle, youtube.com URL, exact title, or unique title fragment"),
         ],
-        sync_watchlist: Annotated[
-            bool,
-            Field(description="Also remove the channel from your RSS watchlist if present"),
-        ] = True,
     ) -> dict[str, Any]:
-        """Unsubscribe the user's real YouTube account from a channel."""
+        """Unsubscribe the user's YouTube account from a channel."""
         try:
-            res = await account.unsubscribe(channel)
+            return await account.unsubscribe(channel)
         except YouTubeAPIError as exc:
             raise ToolError(str(exc)) from exc
-        if sync_watchlist:
-            try:
-                removed = await _wl().remove_by_channel_id(res["channel"]["channel_id"])
-                res["watchlist_removed"] = removed is not None
-            except (WatchlistError, OSError) as exc:
-                res["watchlist_removed"] = False
-                res["watchlist_error"] = str(exc)
-        return res
 
-    @server.tool(title="Sync watchlist from YouTube subscriptions", annotations=REMOVE)
-    async def sync_watchlist(
-        prune: Annotated[
-            bool,
-            Field(description="Remove channels from your watchlist that are no longer in YouTube subscriptions"),
-        ] = False,
-        limit: Annotated[
-            int,
-            Field(ge=1, le=2000, description="Maximum subscriptions to pull when prune=False (ignored when prune=True)"),
-        ] = 500,
-    ) -> dict[str, Any]:
-        """Pull your real YouTube account subscriptions into your RSS watchlist.
-        When prune=True, fetches all subscriptions before removing unsubscribed entries."""
-        try:
-            subs, complete = await account.list_subscriptions(limit=None if prune else limit)
-        except YouTubeAPIError as exc:
-            raise ToolError(str(exc)) from exc
-        if prune and not complete:
-            raise ToolError("Refusing to prune watchlist because the subscription list was incomplete.")
-        incoming = [
-            Channel(
-                title=s["title"],
-                url=s["url"],
-                channel_id=s["channel_id"],
-                added_at=(s.get("subscribed_at") or "")[:10] or None,
-            )
-            for s in subs
-        ]
-        wl = _wl()
-        try:
-            stats = await wl.sync_resolved(incoming, prune=prune)
-        except (WatchlistError, OSError) as exc:
-            raise ToolError(str(exc)) from exc
-        stats["complete"] = complete
-        if expose_paths:
-            stats["file"] = str(wl.path)
-        return stats
+    # -- Search, playlists & video ratings --------------------------------------
 
     @server.tool(title="Search YouTube", annotations=READ_ONLY)
     async def search_youtube(
@@ -582,45 +450,39 @@ def _new_http_client() -> httpx.AsyncClient:
 
 
 def create_server(
-    watchlist_path: Path,
     http: httpx.AsyncClient | None = None,
     *,
     client_secret_path: Path | None = None,
     token_path: Path | None = None,
     auth: AuthProvider | None = None,
-    enable_account_tools: bool = True,
     allowed_emails: Iterable[str] = (),
     allowed_domains: Iterable[str] = (),
 ) -> FastMCP:
     """Create the FastMCP server.
 
     * When ``auth`` is provided (Streamable HTTP with ``GoogleProvider``), per-user tokens come
-      exclusively from FastMCP's request auth context, watchlists are isolated per verified Google
-      user, and local filesystem paths are hidden from tool outputs.
-    * When ``auth`` is None and ``enable_account_tools`` is True (stdio mode), tools use
-      ``GoogleAuth`` with local ``token.json``.
-    * When ``enable_account_tools`` is False (e.g. ``--http --no-auth``), only RSS watchlist
-      tools are registered and no local OAuth credentials are loaded.
+      exclusively from FastMCP's request auth context and local filesystem paths are hidden.
+    * When ``auth`` is None (stdio mode), tools use ``GoogleAuth`` with local ``token.json``.
     """
     owns_http = http is None
     http_client = _new_http_client() if http is None else http
-    cfg_dir = watchlist_path.parent
     is_http_auth = auth is not None
 
-    account: YouTubeAccount | None = None
-    if enable_account_tools:
-        local_auth = (
-            None
-            if is_http_auth
-            else GoogleAuth(
-                client_secret_path or (cfg_dir / "client_secret.json"),
-                token_path or (cfg_dir / "token.json"),
-                http_client,
-            )
+    local_auth = (
+        None
+        if is_http_auth
+        else GoogleAuth(
+            client_secret_path or (Path.home() / ".config" / "youtube-mcp" / "client_secret.json"),
+            token_path or (Path.home() / ".config" / "youtube-mcp" / "token.json"),
+            http_client,
         )
-        account = YouTubeAccount(local_auth, http_client, context_token_getter=_fastmcp_bearer_token)
-
-    wl_pool = _WatchlistPool(watchlist_path, http_client, per_user=is_http_auth)
+    )
+    account = YouTubeAccount(
+        local_auth,
+        http_client,
+        context_token_getter=_fastmcp_bearer_token,
+        user_key_getter=_fastmcp_user_key,
+    )
 
     lifespan = None
     if owns_http:
@@ -635,7 +497,6 @@ def create_server(
         lifespan = _lifespan
 
     return build_server(
-        wl_pool,
         FeedReader(http_client),
         account,
         auth=auth,
